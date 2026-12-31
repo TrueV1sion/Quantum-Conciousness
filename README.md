@@ -1,137 +1,63 @@
 # Quantum Consciousness Framework
 
-A comprehensive quantum computing framework that integrates quantum processing with classical machine learning for enhanced cognitive and NLP tasks.
+Experimental Python tools for comparing how a causal transformer reads state, how learned feature transformations affect predictions, and how a separate circuit simulator preserves amplitudes. The name is historical. These experiments establish neither subjective experience nor quantum advantage.
 
-## Features
+## Run the focused checks
 
-- **Quantum-Classical Hybrid Processing**: Seamlessly combine quantum and classical computing paradigms
-- **Advanced Error Correction**: Robust error correction and mitigation strategies
-- **Quantum Memory Management**: Efficient quantum state storage and retrieval
-- **Quantum-Enhanced NLP**: Natural language processing augmented with quantum computing
-- **Real-time Visualization**: Interactive visualization of quantum states and circuits
+Use Python 3.11 in a clean environment. From this branch of [the repository](https://github.com/TrueV1sion/Quantum-Conciousness), run
 
-## Installation
-
-1. Clone the repository:
 ```bash
-git clone https://github.com/yourusername/quantum-consciousness.git
-cd quantum-consciousness
+python3.11 -m venv .venv
+source .venv/bin/activate
+python -m pip install -e '.[service,checks,simulator]'
+OMP_NUM_THREADS=2 HF_HUB_OFFLINE=1 python -B -m pytest -c pytest-core.ini
 ```
 
-2. Create a virtual environment:
-```bash
-python -m venv venv
-source venv/bin/activate  # On Windows: venv\Scripts\activate
-```
+The core selection explicitly lists the tests across both test directories. It uses local seeded Llama and GPT-2 models, Qiskit 0.45.3 with Aer 0.13.3, and an offline service fixture. The separate legacy pytest configuration also covers other applications with different dependencies. A successful core run gives no assurance about those applications. Use an isolated environment because several modules retain generic top-level names such as config and utils.
 
-3. Install dependencies:
-```bash
-pip install -r requirements.txt
-```
-
-## Quick Start
+## Check a continuation without a download
 
 ```python
-from quantum_processor import QuantumProcessor
-from plugins.quantum_hybrid_optimizer import QuantumHybridOptimizer
-from plugins.quantum_nlp_processor import QuantumNLPProcessor
+import torch
+from transformers import LlamaConfig, LlamaForCausalLM
+from qc_runtime import Binding, Receiver
 
-# Initialize components
-processor = QuantumProcessor(n_qubits=4)
-optimizer = QuantumHybridOptimizer(processor)
-nlp_processor = QuantumNLPProcessor(processor)
-
-# Process text with quantum enhancement
-text = "Quantum computing is revolutionary"
-quantum_embeddings = nlp_processor.process_text(text, quantum_enhance=True)
-
-# Optimize quantum circuit
-circuit = processor.create_quantum_circuit()
-optimized_circuit, metrics = optimizer.optimize_quantum_circuit(circuit)
+torch.manual_seed(293)
+cfg = LlamaConfig(vocab_size=48, hidden_size=32, intermediate_size=64,
+                  num_hidden_layers=2, num_attention_heads=4,
+                  num_key_value_heads=2, max_position_embeddings=32)
+model = LlamaForCausalLM(cfg).eval()
+reader = Receiver(model, "seeded-example-v1")
+ids = torch.tensor([[2, 6, 4, 7, 3]])
+current = Binding("example", "record-7", 1)
+packet = reader.seal(ids[:, :3], current)
+trusted_prefix = packet.prefix_id  # retain independently when sealing
+scores = reader.predict(ids[:, 3:], packet, expected=current, prefix_id=trusted_prefix)
+torch.testing.assert_close(scores, model(ids).logits[:, -1], atol=1e-6, rtol=1e-5)
 ```
 
-## Project Structure
+This copies a full native key/value cache into CPU bytes. It can use substantial memory. Each prediction restores a fresh cache. Use a single unpadded sequence, fixed model and tokenizer revision, one device, full attention and evaluation mode. Only Llama and Qwen3 backbones are accepted for this operation. Different numerical kernels or sequence splits can change scores.
 
-```
-quantum-consciousness/
-├── plugins/
-│   ├── quantum_hybrid_optimizer.py
-│   ├── quantum_error_correction.py
-│   ├── quantum_memory_manager.py
-│   ├── quantum_nlp_processor.py
-│   └── quantum_visualizer.py
-├── src/
-│   ├── quantum_processor.py
-│   └── visualization/
-├── tests/
-│   └── test_quantum_processor.py
-├── examples/
-│   └── demo.py
-├── requirements.txt
-└── README.md
-```
+Keep the current binding and trusted prefix identity outside the packet. Obtain them from a reliable authority each time. Refresh on correction and refuse missing, disputed or withdrawn records. A checksum detects accidental damage. It cannot authorize access, enforce deletion, or authenticate a sender. Treat cache contents like the source text. No remote transport is included.
 
-## Core Components
+## Other interfaces in 0.2.0a1
 
-### Quantum Hybrid Optimizer
-- Optimizes quantum circuits using classical-quantum hybrid approaches
-- Supports various optimization strategies (ADAM, SPSA)
-- Efficient parameter optimization for quantum circuits
+| Component | Behavior and limits |
+| --- | --- |
+| QuantumLLM | Pass QuantumLLMConfig and optionally an existing causal model. The learned mix begins at zero. A nonzero strength activates untrained weights unless trained weights have been loaded. The output head consumes the returned hidden states. The gate uses a differentiable matrix exponential with no unitarity constraint. |
+| QuantumLLMTrainer | Takes batched input_ids, optional attention_mask and labels. Uses shifted token loss with -100 ignored. Freezes the base by default. The final partial accumulation window is included. |
+| EnhancedQuantumAgent(model, tokenizer) | Requires an explicit QuantumLLM and matching tokenizer. predict returns one greedy token and its uncalibrated model probability. No fitting inside requests. |
+| LLMConsciousnessAdapter | One-token readout. The real signed direction and norm must travel together. This representation is larger than the source vector. |
+| StreamingConsciousnessProcessor(config, adapter) | One fresh next-token prediction per incoming text chunk. Retains up to buffer_size trailing input characters independently for each stream. No batch_size argument or implicit generated history. |
+| QuantumSimulator | state_to_tensor returns real and imaginary columns of shape [2**n, 2]. Pair diagnostics use concurrence on the reduced two-qubit state. Phase entropy describes a weighted 16-bin histogram. Circular mean and deviation can be undefined. |
+| server.app | A single code generator with /ready and /generate_code. Startup may fetch a checkpoint. The field option is a sampling heuristic. Tests use a fixture. Do not deploy without reviewing checkpoint provenance, authorization and resource limits. |
 
-### Quantum Error Correction
-- Implements multiple error correction codes
-- Real-time error detection and correction
-- Customizable noise models and error mitigation
+### Migration and evaluation
 
-### Quantum Memory Manager
-- Efficient quantum state storage and retrieval
-- Automatic memory cleanup and optimization
-- Thread-safe operations with locking mechanisms
+The agent, trainer, streaming and state APIs changed. Use the focused tests for executable examples. BridgeState carries per-token features. The final generated state includes the last token. The legacy state and agent APIs are incompatible. Names that mention consciousness or quantum effects are retained for project continuity. Most runtime operations are classical tensor operations. Simulator state reconstruction is a separate experiment.
 
-### Quantum NLP Processor
-- Quantum-enhanced text processing
-- Hybrid quantum-classical attention mechanism
-- Semantic similarity computation using quantum circuits
+The [benchmark requirements](docs/quantum_advantage.md) distinguish code correctness from comparative performance. The [original gate repair notes](docs/quantum_gate_autograd.md) document the parent and the isolated gradient checks. Other prototypes under src, historical plugins, finance experiments, demos and deployment recipes remain outside the qualified scope.
 
-### Quantum Visualizer
-- Interactive visualization of quantum states
-- Bloch sphere representation
-- Quantum circuit visualization
-- Entanglement graph visualization
+## Attribution
 
-## Requirements
-
-- Python 3.8+
-- PyTorch 2.0+
-- Qiskit 0.39+
-- PennyLane 0.28+
-- Other dependencies listed in requirements.txt
-
-## Contributing
-
-1. Fork the repository
-2. Create your feature branch (`git checkout -b feature/amazing-feature`)
-3. Commit your changes (`git commit -m 'Add amazing feature'`)
-4. Push to the branch (`git push origin feature/amazing-feature`)
-5. Open a Pull Request
-
-
-
-## Citation
-
-If you use this framework in your research, please cite:
-
-```bibtex
-@software{quantum_consciousness,
-  title = {Quantum Consciousness Framework},
-  author = {Jared Peck},
-  year = {2023},
-  url = {https://github.com/TrueV1sion/quantum-consciousness}
-}
-```
-
-## Contact
-
-Jared Peck - peckinsights@gmail.com
-Project Link: https://github.com/TrueV1sion/quantum-consciousness 
-
+Jared Peck, *Quantum Consciousness Framework*, 2023. Cite [the repository](https://github.com/TrueV1sion/Quantum-Conciousness) and the commit tested. See [LICENSE](LICENSE).

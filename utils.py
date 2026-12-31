@@ -94,7 +94,7 @@ def calculate_coherence(state1: torch.Tensor, state2: torch.Tensor) -> float:
             
         state1_norm = state1 / (torch.norm(state1) + 1e-10)
         state2_norm = state2 / (torch.norm(state2) + 1e-10)
-        coherence = torch.abs(torch.dot(state1_norm, state2_norm)).item()
+        coherence = torch.abs(torch.vdot(state1_norm, state2_norm)).item()
         return coherence
     except Exception as e:
         logger.error(f"Coherence calculation failed: {str(e)}")

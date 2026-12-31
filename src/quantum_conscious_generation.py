@@ -11,8 +11,6 @@ from torch import Tensor
 
 from transformers import PreTrainedModel, PreTrainedTokenizer
 
-T = TypeVar('T')
-
 
 @dataclass
 class QuantumCoherenceMetrics:

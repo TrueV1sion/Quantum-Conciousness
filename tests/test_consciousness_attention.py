@@ -30,7 +30,7 @@ async def test_attention_mapper(test_config, sample_attention_patterns):
 @pytest.mark.asyncio
 async def test_consciousness_guided_attention(test_config, sample_llm_states, sample_consciousness_field):
     """Test consciousness-guided attention mechanism."""
-    attention = ConsciousnessGuidedAttention(test_config.bridge)
+    attention = ConsciousnessGuidedAttention(test_config.bridge).to(sample_llm_states.device)
     
     # Forward pass
     enhanced_attention, patterns = await attention.forward(

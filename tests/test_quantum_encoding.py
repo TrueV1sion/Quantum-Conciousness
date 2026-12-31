@@ -3,29 +3,13 @@ import numpy as np
 from qiskit import QuantumCircuit
 from qiskit.quantum_info import Statevector
 import torch
-import asyncio
 
 from quantum_simulation import QuantumSimulator
-from enhanced_quantum_agent import EnhancedQuantumAgent
-from config import SystemConfig, PathwayConfig
 
 @pytest.fixture
 def quantum_simulator():
     """Create a quantum simulator instance for testing."""
     return QuantumSimulator(num_qubits=4)
-
-@pytest.fixture
-def quantum_agent():
-    """Create a quantum agent instance for testing."""
-    config = SystemConfig(
-        quantum_dim=16,
-        consciousness_dim=32,
-        unified_dim=64,
-        active_dimensions=['quantum', 'consciousness'],
-        processing_mode='QUANTUM'
-    )
-    pathway_config = PathwayConfig()
-    return EnhancedQuantumAgent(config=config, pathway_config=pathway_config)
 
 def test_quantum_circuit_creation(quantum_simulator):
     """Test creation of quantum circuits with basic operations."""
@@ -85,21 +69,11 @@ def test_quantum_features(quantum_simulator):
     # Verify entropy is non-negative
     assert features['state_entropy'] >= 0.0
 
-@pytest.mark.asyncio
-async def test_text_encoding(quantum_agent):
-    """Test encoding and processing of text information."""
-    test_input = "quantum consciousness"
-    
-    # Process input through agent
-    response = await quantum_agent.forward(test_input)
-    
-    assert response.confidence > 0.5  # Should have reasonable confidence
-    assert response.processing_time > 0  # Should take some time to process
-    assert isinstance(response.text, str)  # Should return text response
-    
-    # Verify quantum coherence in metadata
-    assert 'quantum_coherence' in response.metadata
-    assert 0.0 <= response.metadata['quantum_coherence'] <= 1.0
+# Causal agent behavior is tested separately in test/test_agent.py.
+def test_unknown_operation_is_rejected(quantum_simulator):
+    with pytest.raises(ValueError, match="Unknown operation"):
+        quantum_simulator.create_circuit([{"type": "unknown", "params": {}}])
+
 
 def test_density_matrix_properties(quantum_simulator):
     """Test properties of the quantum state density matrix."""
@@ -133,5 +107,15 @@ def test_state_conversion(quantum_simulator):
     
     # Verify tensor properties
     assert torch.is_floating_point(tensor)
-    assert torch.all(tensor >= 0)  # Amplitudes should be non-negative
+    assert tensor.shape == (16, 2)
+    assert np.allclose(torch.view_as_complex(tensor.contiguous()).numpy(), state.data, atol=1e-7)
     assert np.allclose(torch.sum(tensor ** 2).item(), 1.0)  # Normalized 
+
+def test_phase_histogram_distinguishes_opposed_components(quantum_simulator):
+    v = torch.zeros(16)
+    v[:2] = torch.tensor([1.0, -1.0])
+    quantum_simulator.tensor_to_state(v)
+    stats = quantum_simulator.get_quantum_features()["phase_distribution"]
+    assert stats["phase_entropy"] == pytest.approx(1.0)
+    assert stats["mean_phase"] is None
+    assert stats["phase_std"] is None

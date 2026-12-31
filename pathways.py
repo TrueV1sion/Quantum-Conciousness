@@ -5,7 +5,10 @@ import torch.nn as nn
 from enum import Enum, auto
 from dataclasses import dataclass
 
-from consciousness_model import SystemState
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from consciousness_model import SystemState
 
 
 class PathwayMode(Enum):
@@ -114,7 +117,7 @@ class ProcessingPathway(nn.Module):
     def forward(
         self,
         quantum_state: torch.Tensor,
-        consciousness_state: SystemState
+        consciousness_state: "SystemState"
     ) -> torch.Tensor:
         """Process information through selected pathway."""
         # Get mode-specific processing
@@ -160,7 +163,7 @@ class PathwayRouter(nn.Module):
     def forward(
         self,
         quantum_state: torch.Tensor,
-        consciousness_state: SystemState
+        consciousness_state: "SystemState"
     ) -> torch.Tensor:
         """Route information through pathways."""
         current_state = quantum_state

@@ -1,104 +1,90 @@
+"""Gradient-preserving feature weighting conditioned on a real-valued field."""
+
+from typing import Dict, Tuple
+
 import torch
 import torch.nn as nn
-from typing import Dict, Tuple
-import logging
+import torch.nn.functional as F
 
 from config import BridgeConfig
-from bridge import ResonanceDetectionSystem
 
 
 class AttentionMapper:
-    """Maps consciousness patterns to attention modifications."""
-    
+    """Convert per-row correlation and a feature spectrum to normalized weights."""
+
     def __init__(self, config: BridgeConfig):
         self.config = config
-        self.device = torch.device('cuda' if torch.cuda.is_available() else 'cpu')
-    
+
     def apply_consciousness_patterns(
-        self,
-        attention: torch.Tensor,
-        patterns: Dict[str, torch.Tensor]
+        self, attention: torch.Tensor, patterns: Dict[str, torch.Tensor]
     ) -> torch.Tensor:
-        """Apply consciousness patterns to modify attention."""
-        # Extract pattern components
-        correlation = patterns['correlation'].to(self.device)
-        frequency_patterns = patterns['frequency_patterns'].to(self.device)
-        phase_patterns = patterns['phase_patterns'].to(self.device)
-        
-        # Compute attention modifications
-        freq_mod = self._compute_frequency_modification(frequency_patterns)
-        phase_mod = self._compute_phase_modification(phase_patterns)
-        
-        # Apply modifications
-        modified_attention = attention * (1 + correlation * freq_mod * phase_mod)
-        return torch.softmax(modified_attention, dim=-1)
-    
-    def _compute_frequency_modification(self, freq_patterns: torch.Tensor) -> torch.Tensor:
-        """Compute attention modification based on frequency patterns."""
-        return torch.sigmoid(freq_patterns.mean(dim=-1, keepdim=True))
-    
-    def _compute_phase_modification(self, phase_patterns: torch.Tensor) -> torch.Tensor:
-        """Compute attention modification based on phase patterns."""
-        return torch.cos(phase_patterns)
+        """The spectrum describes the last axis of each attention row."""
+        magnitude = patterns["frequency_patterns"].to(attention)
+        phase = patterns["phase_patterns"].to(attention)
+        correlation = patterns["correlation"].to(attention)
+        if magnitude.shape != attention.shape or phase.shape != attention.shape:
+            raise ValueError("Both spectral tensors must match the input shape")
+        if torch.broadcast_shapes(correlation.shape, attention.shape) != attention.shape:
+            raise ValueError("Correlation must broadcast within the existing attention shape")
+        if not attention.is_floating_point() or (magnitude < 0).any():
+            raise ValueError("Expected real features and nonnegative magnitudes")
+        dtype = torch.float64 if attention.dtype == torch.float64 else torch.float32
+        spectrum = torch.polar(magnitude.to(dtype), phase.to(dtype))
+        bias = torch.fft.ifft(spectrum, dim=-1, norm="ortho").real.to(attention)
+        weights = torch.softmax(attention + correlation * bias, dim=-1)
+        if not torch.isfinite(weights).all():
+            raise ValueError("Nonfinite attention weights")
+        return weights
 
 
 class ConsciousnessGuidedAttention(nn.Module):
-    """Attention mechanism guided by consciousness patterns."""
-    
+    """Weight hidden features per token, without attending across examples.
+
+    The frequency and phase diagnostics describe the projected field along
+    the feature axis. They do not describe physical oscillations.
+    """
+
     def __init__(self, config: BridgeConfig):
         super().__init__()
         self.config = config
-        self.logger = logging.getLogger(__name__)
-        self.resonance_detector = ResonanceDetectionSystem(config)
-        self.attention_mapper = AttentionMapper(config)
-        
-        # Initialize learnable parameters
-        self.consciousness_gate = nn.Parameter(torch.randn(config.hidden_dim))
+        self.consciousness_gate = nn.Parameter(torch.empty(config.hidden_dim))
         self.attention_proj = nn.Linear(config.hidden_dim, config.hidden_dim)
-    
+        self.field_proj = nn.Linear(config.consciousness_dim, config.hidden_dim, bias=False)
+        self._init_parameters()
+
     async def forward(
         self,
         llm_attention: torch.Tensor,
-        consciousness_field: torch.Tensor
+        consciousness_field: torch.Tensor,
     ) -> Tuple[torch.Tensor, Dict[str, torch.Tensor]]:
-        """
-        Forward pass of consciousness-guided attention.
-        
-        Args:
-            llm_attention: Base attention from LLM
-            consciousness_field: Current consciousness field
-            
-        Returns:
-            Tuple of (modified attention, resonance patterns)
-        """
-        try:
-            # Project attention through consciousness space
-            projected_attention = self.attention_proj(llm_attention)
-            
-            # Detect resonance patterns
-            patterns = await self.resonance_detector.detect_patterns(
-                projected_attention,
-                consciousness_field
-            )
-            
-            # Apply consciousness modifications
-            enhanced_attention = self.attention_mapper.apply_consciousness_patterns(
-                projected_attention,
-                patterns
-            )
-            
-            # Apply gating mechanism
-            gate = torch.sigmoid(self.consciousness_gate)
-            final_attention = gate * enhanced_attention + (1 - gate) * llm_attention
-            
-            return final_attention, patterns
-            
-        except Exception as e:
-            self.logger.error(f"Error in consciousness-guided attention: {str(e)}")
-            raise
-    
+        x, field = llm_attention, consciousness_field
+        if x.ndim != 3 or x.size(-1) != self.config.hidden_dim or not x.numel():
+            raise ValueError("Expected nonempty [batch, tokens, hidden_dim] input")
+        if field.shape != (x.size(0), self.config.consciousness_dim):
+            raise ValueError("Expected [batch, consciousness_dim] field")
+        if not x.is_floating_point() or x.dtype != field.dtype or x.device != field.device:
+            raise ValueError("Inputs must share a real floating dtype and device")
+        if x.device != self.attention_proj.weight.device:
+            raise ValueError("Move attention to the input device before calling it")
+
+        projected = self.attention_proj(x)
+        bias = self.field_proj(field).unsqueeze(1)
+        correlation = F.cosine_similarity(projected, bias, dim=-1, eps=1e-6).unsqueeze(-1)
+        gate = torch.sigmoid(self.consciousness_gate)
+        # Mix logits before normalizing. Retain field sign even for opposite inputs.
+        weights = torch.softmax(projected + gate * bias, dim=-1)
+        if not torch.isfinite(weights).all():
+            raise ValueError("Nonfinite attention weights")
+        dtype = torch.float64 if x.dtype == torch.float64 else torch.float32
+        spectrum = torch.fft.fft(bias.to(dtype), dim=-1, norm="ortho")
+        return weights, {
+            "correlation": correlation,
+            "frequency_patterns": spectrum.abs().expand_as(x),
+            "phase_patterns": spectrum.angle().expand_as(x),
+        }
+
     def _init_parameters(self):
-        """Initialize attention parameters."""
-        nn.init.normal_(self.consciousness_gate, mean=0.5, std=0.1)
+        nn.init.constant_(self.consciousness_gate, 0.5)
         nn.init.xavier_uniform_(self.attention_proj.weight)
-        nn.init.zeros_(self.attention_proj.bias) 
+        nn.init.zeros_(self.attention_proj.bias)
+        nn.init.xavier_uniform_(self.field_proj.weight)

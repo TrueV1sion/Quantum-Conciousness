@@ -54,9 +54,13 @@ not reconstruct the layer formula, stub configuration types, or claim that
 the full application imports successfully. This isolates the numerical
 regression while retaining the actual source being changed.
 
-## Existing application blockers
+## Historical blockers on the original gate branch
 
-Both before and after this repair:
+The traces and dependency notes below describe the original gate-only change.
+In 0.2.0a1 the root imports, causal model, agent API and trainer changed.
+See the top-level README for the current scope and regression commands.
+
+Before and after the gate-only change:
 
 ```text
 python -c "import processors"

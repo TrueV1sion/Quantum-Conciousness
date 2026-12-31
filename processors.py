@@ -115,7 +115,7 @@ class ConsciousnessAttentionLayer(nn.Module):
     def __init__(self, dim: int):
         super().__init__()
         self.dim = dim
-        self.attention = nn.MultiheadAttention(dim, num_heads=8)
+        self.attention = nn.MultiheadAttention(dim, num_heads=8, batch_first=True)
     
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         """Apply consciousness-specific attention."""

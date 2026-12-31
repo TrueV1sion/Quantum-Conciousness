@@ -1,164 +1,141 @@
-# bridge.py
+"""Synchronous fusion of two real-valued feature streams."""
+
+import math
+from dataclasses import dataclass
+from enum import Enum, auto
+from typing import Dict, Optional, Tuple, Union
 
 import torch
 import torch.nn as nn
-from typing import Dict, Optional, Tuple
-from dataclasses import dataclass
-from enum import Enum, auto
+import torch.nn.functional as F
 
-from consciousness_model import SystemState
+from config import BridgeConfig as ModelBridgeConfig
+
 
 class TransferDirection(Enum):
-    """Direction of information transfer across bridge."""
     QUANTUM_TO_CLASSICAL = auto()
     CLASSICAL_TO_QUANTUM = auto()
     BIDIRECTIONAL = auto()
 
+
 @dataclass
 class BridgeConfig:
-    """Configuration for quantum-classical bridge."""
+    """Local width convention. The model-level config is also accepted."""
+
     quantum_dim: int
     classical_dim: int
     num_bridge_layers: int = 3
     transfer_direction: TransferDirection = TransferDirection.BIDIRECTIONAL
-    resonance_threshold: float = 0.8
-    coherence_threshold: float = 0.7
+
+
+@dataclass(frozen=True)
+class BridgeState:
+    """Per-example or per-token features and descriptive diagnostics.
+
+    projected_cosine compares the final projected Q with C in [-1, 1].
+    normalized_energy_entropy is Shannon entropy of Q's squared feature
+    magnitudes divided by log(width), defined as zero for a zero vector.
+    Neither diagnostic measures quantum entanglement or prediction accuracy.
+    """
+
+    quantum_state: torch.Tensor
+    classical_state: torch.Tensor
+    resonance_field: torch.Tensor
+    projected_cosine: torch.Tensor
+    normalized_energy_entropy: torch.Tensor
+
+
+def _normalized_energy_entropy(x: torch.Tensor) -> torch.Tensor:
+    if x.size(-1) == 1:
+        return x[..., 0] * 0
+    x = x.double() if x.dtype == torch.float64 else x.float()
+    tiny = torch.finfo(x.dtype).tiny
+    energy = (x / x.abs().amax(dim=-1, keepdim=True).clamp_min(tiny)).square()
+    p = energy / energy.sum(dim=-1, keepdim=True).clamp_min(tiny)
+    h = -(p * p.clamp_min(tiny).log()).sum(dim=-1)
+    return (h / math.log(x.size(-1))).clamp(0, 1)
+
+
+def _transform(input_width, width, activation):
+    # Layer normalization on a scalar erases its entire signal.
+    return nn.Sequential(
+        nn.Linear(input_width, width),
+        nn.LayerNorm(width) if width > 1 else nn.Identity(),
+        activation,
+    )
+
 
 class QuantumConsciousnessResonanceBridge(nn.Module):
-    """Bridge between quantum and classical information domains."""
-    
-    def __init__(self, config: BridgeConfig):
+    """Learned, pointwise cross-projections. No implicit sequence mixing."""
+
+    def __init__(self, config: Union[BridgeConfig, ModelBridgeConfig]):
         super().__init__()
+        if isinstance(config, ModelBridgeConfig):
+            config = BridgeConfig(config.quantum_dim, config.classical_dim, config.num_bridge_layers)
+        q, c = config.quantum_dim, config.classical_dim
+        if any(type(n) is not int or n < 1 for n in (q, c, config.num_bridge_layers)):
+            raise ValueError("Widths and number of layers must be positive integers")
+        if not isinstance(config.transfer_direction, TransferDirection):
+            raise ValueError("Unsupported transfer direction")
         self.config = config
-        
-        # Quantum to classical projection
-        self.quantum_projection = nn.Sequential(
-            nn.Linear(config.quantum_dim, config.classical_dim),
-            nn.LayerNorm(config.classical_dim),
-            nn.GELU()
-        )
-        
-        # Classical to quantum projection
-        self.classical_projection = nn.Sequential(
-            nn.Linear(config.classical_dim, config.quantum_dim),
-            nn.LayerNorm(config.quantum_dim),
-            nn.Tanh()
-        )
-        
-        # Resonance detection
-        self.resonance_gate = nn.Sequential(
-            nn.Linear(config.quantum_dim + config.classical_dim, config.quantum_dim),
-            nn.Sigmoid()
-        )
-        
-        # Bridge layers for information transfer
-        self.bridge_layers = nn.ModuleList([
+        self.quantum_projection = _transform(q, c, nn.GELU())
+        self.classical_projection = _transform(c, q, nn.Tanh())
+        self.resonance_gate = nn.Sequential(nn.Linear(q + c, q), nn.Sigmoid())
+        self.bridge_layers = nn.ModuleList(
             BridgeLayer(config) for _ in range(config.num_bridge_layers)
-        ])
-    
+        )
+
     def transfer(
         self,
         quantum_state: torch.Tensor,
         classical_state: torch.Tensor,
-        pathway_config: Optional[Dict] = None
-    ) -> SystemState:
-        """Transfer information between quantum and classical domains."""
-        # Initial projections
-        q_proj = self.quantum_projection(quantum_state)
-        c_proj = self.classical_projection(classical_state)
-        
-        # Calculate resonance
-        combined = torch.cat([quantum_state, classical_state], dim=-1)
-        resonance = self.resonance_gate(combined)
-        
-        # Process through bridge layers
-        current_q = quantum_state
-        current_c = classical_state
-        
+        pathway_config: Optional[Dict] = None,
+    ) -> BridgeState:
+        """Fuse [B,Q] or [B,T,Q] with [B,C] or corresponding [B,T,C]."""
+        if pathway_config is not None and pathway_config != {}:
+            raise ValueError("Pathway options are not implemented for the synchronous bridge")
+        q, c = quantum_state, classical_state
+        for x, width in ((q, self.config.quantum_dim), (c, self.config.classical_dim)):
+            if x.ndim not in (2, 3) or x.shape[-1] != width or not x.numel():
+                raise ValueError("Expected nonempty batch or sequence with configured feature width")
+            if not x.is_floating_point() or not torch.isfinite(x).all():
+                raise ValueError("Expected finite real floating point features")
+        if q.dtype != c.dtype or q.device != c.device or q.size(0) != c.size(0):
+            raise ValueError("Both streams must agree in dtype, device and batch size")
+        if q.ndim == 3 and c.ndim == 2:
+            c = c.unsqueeze(1).expand(-1, q.size(1), -1)
+        if q.shape[:-1] != c.shape[:-1]:
+            raise ValueError("Sequence dimensions must agree")
+
         for layer in self.bridge_layers:
-            current_q, current_c = layer(
-                current_q,
-                current_c,
-                resonance
-            )
-        
-        # Calculate coherence and entanglement
-        coherence = self._calculate_coherence(current_q, current_c)
-        entanglement = self._calculate_entanglement(current_q)
-        
-        return SystemState(
-            quantum_state=current_q,
-            classical_state=current_c,
-            coherence=coherence.item(),
-            entanglement=entanglement.item(),
-            resonance_field=resonance
-        )
-    
-    def project_to_classical(self, state: SystemState) -> torch.Tensor:
-        """Project unified state back to classical domain."""
-        return self.quantum_projection(state.quantum_state)
-    
-    def _calculate_coherence(
-        self,
-        quantum_state: torch.Tensor,
-        classical_state: torch.Tensor
-    ) -> torch.Tensor:
-        """Calculate coherence between quantum and classical states."""
-        q_norm = torch.norm(quantum_state, dim=-1)
-        c_norm = torch.norm(classical_state, dim=-1)
-        
-        similarity = torch.cosine_similarity(
-            quantum_state,
-            classical_state,
-            dim=-1
-        )
-        
-        return similarity * torch.minimum(q_norm, c_norm)
-    
-    def _calculate_entanglement(self, quantum_state: torch.Tensor) -> torch.Tensor:
-        """Calculate quantum entanglement measure."""
-        # Use von Neumann entropy as entanglement measure
-        state_density = torch.abs(quantum_state) ** 2
-        entropy = -torch.sum(
-            state_density * torch.log(state_density + 1e-10),
-            dim=-1
-        )
-        return entropy
+            gate = self.resonance_gate(torch.cat((q, c), dim=-1))
+            q, c = layer(q, c, gate * self.classical_projection(c), self.quantum_projection(gate * q))
+
+        projected = self.quantum_projection(q)
+        cosine = F.cosine_similarity(projected, c, dim=-1, eps=1e-6).clamp(-1, 1)
+        entropy = _normalized_energy_entropy(q)
+        if not all(torch.isfinite(x).all() for x in (q, c, gate, cosine, entropy)):
+            raise FloatingPointError("Nonfinite bridge output")
+        return BridgeState(q, c, gate, cosine, entropy)
+
+    def project_to_classical(self, state: BridgeState) -> torch.Tensor:
+        """The projection is already included in the classical update."""
+        return state.classical_state
+
 
 class BridgeLayer(nn.Module):
-    """Single layer of quantum-classical bridge."""
-    
+    """Apply both updates to the same input snapshot."""
+
     def __init__(self, config: BridgeConfig):
         super().__init__()
-        self.config = config
-        
-        # Quantum transformation
-        self.quantum_transform = nn.Sequential(
-            nn.Linear(config.quantum_dim * 2, config.quantum_dim),
-            nn.LayerNorm(config.quantum_dim),
-            nn.GELU()
-        )
-        
-        # Classical transformation
-        self.classical_transform = nn.Sequential(
-            nn.Linear(config.classical_dim * 2, config.classical_dim),
-            nn.LayerNorm(config.classical_dim),
-            nn.GELU()
-        )
-    
-    def forward(
-        self,
-        quantum_state: torch.Tensor,
-        classical_state: torch.Tensor,
-        resonance: torch.Tensor
-    ) -> Tuple[torch.Tensor, torch.Tensor]:
-        """Process states through bridge layer."""
-        # Quantum update
-        q_input = torch.cat([quantum_state, resonance * classical_state], dim=-1)
-        q_out = self.quantum_transform(q_input)
-        
-        # Classical update
-        c_input = torch.cat([classical_state, resonance * quantum_state], dim=-1)
-        c_out = self.classical_transform(c_input)
-        
-        return q_out, c_out
+        self.direction = config.transfer_direction
+        q, c = config.quantum_dim, config.classical_dim
+        self.quantum_transform = _transform(2 * q, q, nn.GELU())
+        self.classical_transform = _transform(2 * c, c, nn.GELU())
+
+    def forward(self, q, c, c_to_q, q_to_c) -> Tuple[torch.Tensor, torch.Tensor]:
+        if self.direction != TransferDirection.QUANTUM_TO_CLASSICAL:
+            q = q + self.quantum_transform(torch.cat((q, c_to_q), dim=-1))
+        if self.direction != TransferDirection.CLASSICAL_TO_QUANTUM:
+            c = c + self.classical_transform(torch.cat((c, q_to_c), dim=-1))
+        return q, c

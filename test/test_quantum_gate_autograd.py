@@ -1,8 +1,8 @@
 """Focused tests of the exact QuantumGateLayer source in processors.py.
 
-Scope is deliberately isolated: processors.py currently imports SystemConfig,
-UnifiedState, and ProcessingDimension that are absent from root config.py.
-These tests therefore compile its unmodified QuantumGateLayer AST with real
+On the original parent, missing configuration types blocked module import.
+To remain runnable on that parent, these tests isolate QuantumGateLayer.
+They compile its unmodified AST with real
 torch/nn and the real utils.matrix_exponential callable. They neither invent
 configuration stubs nor establish that processors.py or the application can
 be imported. A passing result qualifies this class in isolation only.

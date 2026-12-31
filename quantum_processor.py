@@ -3,9 +3,9 @@ import torch.nn as nn
 import torch.nn.functional as F
 import numpy as np
 from typing import Dict, List, Optional, Tuple, Union
-from qiskit import QuantumCircuit, QuantumRegister, ClassicalRegister
+from qiskit import Aer, ClassicalRegister, QuantumCircuit, QuantumRegister, execute
 from qiskit.circuit import Parameter
-from qiskit.quantum_info import Statevector
+from qiskit.quantum_info import DensityMatrix, Operator, Statevector
 from qiskit.extensions import UnitaryGate
 
 
@@ -783,6 +783,7 @@ class QuantumProcessor:
             self.apply_quantum_fourier_transform(
                 circuit,
                 tuple(range(min(3, self.n_qubits)))
+            )
         
         # Get quantum state
         state_vector = self.get_statevector(circuit)
@@ -944,6 +945,7 @@ class QuantumProcessor:
             self.apply_quantum_fourier_transform(
                 circuit,
                 tuple(range(min(4, self.n_qubits)))
+            )
         
         # Measure quantum state with error mitigation
         measurements = self.measure_state_tomography_enhanced(

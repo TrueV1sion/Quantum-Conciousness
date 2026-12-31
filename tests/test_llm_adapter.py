@@ -1,10 +1,10 @@
+import asyncio
 import pytest
 import torch
 from llm_adapter import QuantumStateMapper, LLMConsciousnessAdapter
 
 
-@pytest.mark.asyncio
-async def test_quantum_state_mapper(test_config, sample_llm_states):
+def test_quantum_state_mapper(test_config, sample_llm_states):
     """Test quantum state mapping functionality."""
     mapper = QuantumStateMapper(test_config.bridge)
     
@@ -23,39 +23,36 @@ async def test_quantum_state_mapper(test_config, sample_llm_states):
     assert reconstructed_states.shape == sample_llm_states.shape
 
 
-@pytest.mark.asyncio
-async def test_llm_consciousness_adapter(test_config, sample_consciousness_field):
-    """Test LLM consciousness adapter functionality."""
-    adapter = LLMConsciousnessAdapter("test-model", test_config.bridge)
-    
-    # Test processing with consciousness
-    input_text = "Test input text"
-    output_text, transfer_info = await adapter.process_with_consciousness(
-        input_text,
-        sample_consciousness_field
-    )
-    
-    # Verify output types
-    assert isinstance(output_text, str)
-    assert hasattr(transfer_info, 'data')
-    assert hasattr(transfer_info, 'integrity_score')
-    
-    # Test caching
-    cache_key = hash(input_text)
-    assert cache_key in adapter.state_cache
+@pytest.fixture
+def adapter(test_config, device):
+    from transformers import LlamaConfig, LlamaForCausalLM
+
+    class Tokenizer:
+        def __call__(self, text, **kwargs):
+            return {"input_ids": torch.tensor([[ord(c) % 32 for c in text]])}
+
+        def decode(self, ids, **kwargs):
+            return str(ids[0])
+
+    torch.manual_seed(283)
+    model = LlamaForCausalLM(LlamaConfig(vocab_size=32, hidden_size=16,
+        intermediate_size=32, num_hidden_layers=1, num_attention_heads=2))
+    return LLMConsciousnessAdapter("local", test_config.bridge,
+        model=model, tokenizer=Tokenizer(), device=device)
 
 
-@pytest.mark.asyncio
-async def test_adapter_error_handling(test_config, sample_consciousness_field):
-    """Test error handling in adapter."""
-    adapter = LLMConsciousnessAdapter("test-model", test_config.bridge)
-    
-    # Test with invalid input
-    with pytest.raises(Exception):
-        await adapter.process_with_consciousness(
-            None,  # Invalid input
-            sample_consciousness_field
-        )
+def test_llm_consciousness_adapter(adapter):
+    output, result = asyncio.run(adapter.process_with_consciousness("Test input", torch.zeros(16)))
+    assert output == str(result.token_id)
+    assert result.data.shape == (1, 16)
+    assert result.logits.shape == (1, 32)
+    assert result.token_id == result.logits.argmax().item()
+
+
+def test_adapter_error_handling(adapter):
+    for value in (None, "", "  ", "a" * (adapter.config.max_sequence_length + 1)):
+        with pytest.raises(ValueError):
+            asyncio.run(adapter.process_with_consciousness(value))
 
 
 def test_state_mapper_device_handling(test_config, device):
@@ -69,27 +66,13 @@ def test_state_mapper_device_handling(test_config, device):
     quantum_states = mapper.map_to_quantum(test_states)
     
     # Verify device placement
-    assert quantum_states.device == device
+    assert quantum_states.device == torch.empty(0, device=device).device
 
 
-@pytest.mark.asyncio
-async def test_adapter_batch_processing(test_config, sample_consciousness_field):
-    """Test batch processing in adapter."""
-    adapter = LLMConsciousnessAdapter("test-model", test_config.bridge)
-    
-    # Process multiple inputs
-    inputs = ["First input", "Second input", "Third input"]
-    results = []
-    
-    for input_text in inputs:
-        output, info = await adapter.process_with_consciousness(
-            input_text,
-            sample_consciousness_field
-        )
-        results.append(output)
-    
-    # Verify unique outputs
-    assert len(set(results)) == len(inputs)  # Each input should produce unique output
-    
-    # Verify cache population
-    assert len(adapter.state_cache) == len(inputs) 
+def test_adapter_request_isolation(adapter):
+    _, a = asyncio.run(adapter.process_with_consciousness("First input"))
+    _, b = asyncio.run(adapter.process_with_consciousness("Second input"))
+    _, again = asyncio.run(adapter.process_with_consciousness("First input"))
+    assert not torch.equal(a.logits, b.logits)
+    torch.testing.assert_close(again.logits, a.logits)
+    assert not hasattr(adapter, "state_cache")
