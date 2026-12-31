@@ -1,18 +1,18 @@
-from fastapi import FastAPI, Body, HTTPException
-from pydantic import BaseModel
+"""Single-generator inference service. Only supplied fields affect sampling."""
+
+import logging
+import math
+from contextlib import asynccontextmanager
+from typing import List, Optional
+
 import torch
-import asyncio
+from fastapi import FastAPI, HTTPException
+from fastapi.concurrency import run_in_threadpool
+from pydantic import BaseModel, Field
 
-# Import your pipeline and plugin manager classes
-from src.meta_cognitive_pipeline import MetaCognitivePipeline
+from plugins.quantum_code_generator import QuantumCodeGeneratorPlugin
 
-app = FastAPI(
-    title="Quantum Code Generation SaaS",
-    description="A simple SaaS interface for quantum-enhanced code generation.",
-    version="0.1.0"
-)
 
-# Example config for the quantum code generator plugin
 DEFAULT_CONFIG = {
     "model_name": "microsoft/CodeGPT-small-py",
     "quantum_coherence_weight": 0.2,
@@ -21,41 +21,79 @@ DEFAULT_CONFIG = {
     "top_p": 0.95
 }
 
-# Pydantic Models for request/response typing
+
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    app.state.generator = None
+    try:
+        generator = QuantumCodeGeneratorPlugin()
+        await run_in_threadpool(generator.initialize, DEFAULT_CONFIG)
+        app.state.generator = generator
+    except Exception as exc:
+        # Leave readiness available without exposing model paths to clients.
+        logging.error("Generator startup failed (%s)", type(exc).__name__)
+    try:
+        yield
+    finally:
+        app.state.generator = None
+
+
+app = FastAPI(
+    title="Code Generation",
+    description="One causal language model with optional field-based sampling.",
+    version="0.2.0",
+    lifespan=lifespan,
+)
+
+
 class CodeGenRequest(BaseModel):
     code_prompt: str
     use_quantum: bool = True
+    quantum_field: Optional[List[float]] = Field(
+        default=None,
+        description="Optional numeric feature vector. No vector means baseline decoding.",
+    )
+
 
 class CodeGenResponse(BaseModel):
     final_code: str
-    quantum_coherence: float
+    quantum_coherence: float = Field(description="Mean absolute field value, zero if disabled.")
     adjusted_temperature: float
     adjusted_top_p: float
+    field_applied: bool
 
 
-@app.on_event("startup")
-async def startup_event():
-    """
-    Initialize the MetaCognitivePipeline at startup.
-    """
-    global pipeline
-    pipeline = MetaCognitivePipeline(plugin_dir="plugins", config=DEFAULT_CONFIG)
-    # The plugins (including QuantumCodeGeneratorPlugin) will be loaded automatically.
+def _generator() -> QuantumCodeGeneratorPlugin:
+    generator = getattr(app.state, "generator", None)
+    if generator is None:
+        raise HTTPException(status_code=503, detail="Generator unavailable")
+    return generator
+
+
+@app.get("/ready")
+async def readiness():
+    _generator()
+    return {"ready": True}
 
 
 @app.post("/generate_code", response_model=CodeGenResponse)
 async def generate_code(request: CodeGenRequest):
+    if not request.code_prompt.strip():
+        raise HTTPException(status_code=422, detail="A nonblank code prompt is required")
+    generator = _generator()
+    values = request.quantum_field if request.use_quantum else None
+    field = None
+    if values is not None:
+        if not 1 <= len(values) <= 4096 or not all(math.isfinite(v) for v in values):
+            raise HTTPException(status_code=422, detail="Supply 1 to 4096 finite features")
+        field = torch.tensor(values, dtype=torch.float64)
+    state = {"code_prompt": request.code_prompt, "quantum_field": field}
     try:
-        quantum_field = torch.randn(16) if request.use_quantum else None
-        initial_state = {"code_prompt": request.code_prompt, "quantum_field": quantum_field}
-        results = await pipeline.run_pipeline(initial_state)
-        plugin_results = results["plugin_results"].get("QuantumCodeGeneratorPlugin", {})
-    except Exception as e:
-        raise HTTPException(status_code=500, detail=f"Code generation failed: {str(e)}")
-
-    return CodeGenResponse(
-        final_code=plugin_results.get("final_code", ""),
-        quantum_coherence=plugin_results.get("quantum_coherence", 1.0),
-        adjusted_temperature=plugin_results.get("adjusted_temperature", 0.8),
-        adjusted_top_p=plugin_results.get("adjusted_top_p", 0.95)
-    ) 
+        updated = await run_in_threadpool(generator.process_state, state)
+        result = updated["quantum_code_generation"]
+        if "error" in result or not result["final_code"].strip():
+            raise ValueError("Missing completion")
+        return CodeGenResponse(**result, field_applied=field is not None)
+    except Exception as exc:
+        logging.error("Generator request failed (%s)", type(exc).__name__)
+        raise HTTPException(status_code=500, detail="Code generation failed") from exc

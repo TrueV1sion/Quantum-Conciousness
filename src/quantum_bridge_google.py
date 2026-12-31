@@ -255,4 +255,3 @@ class GoogleQuantumBridge(Generic[T]):
                     )
         
         return noisy_circuit
-``` 

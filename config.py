@@ -1,5 +1,19 @@
 from dataclasses import dataclass
-from typing import Optional
+from enum import Enum, auto
+from src.config import SystemConfig, UnifiedState, ProcessingDimension
+
+
+class SystemMode(Enum):
+    INFERENCE = auto()
+    EXTREME = auto()
+
+
+@dataclass
+class PathwayConfig:
+    num_layers: int = 2
+    num_heads: int = 4
+    ff_dim: int = 512
+    dropout: float = 0.1
 
 
 @dataclass
@@ -26,6 +40,13 @@ class BridgeConfig:
     num_layers: int = 12
     dropout_rate: float = 0.1
     
+    mode: SystemMode = SystemMode.INFERENCE
+    num_bridge_layers: int = 3
+
+    @property
+    def classical_dim(self):
+        return self.consciousness_dim
+
     def validate(self) -> None:
         """Validate configuration parameters."""
         assert self.consciousness_dim > 0, "Consciousness dimension must be positive"
@@ -35,3 +56,10 @@ class BridgeConfig:
         assert 0 <= self.entanglement_threshold <= 1, "Entanglement threshold must be between 0 and 1"
         assert 0 <= self.coherence_threshold <= 1, "Coherence threshold must be between 0 and 1"
         assert 0 <= self.resonance_threshold <= 1, "Resonance threshold must be between 0 and 1"
+
+
+@dataclass
+class UnifiedConfig:
+    bridge: BridgeConfig
+    pathway: PathwayConfig
+    max_sequence_length: int = 512

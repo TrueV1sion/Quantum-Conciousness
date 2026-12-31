@@ -105,7 +105,7 @@ class QuantumGateLayer(nn.Module):
         """Apply quantum gate transformation."""
         # Handle batched input
         batch_size = x.size(0)
-        unitary = matrix_exponential(self.unitary)
+        unitary = torch.linalg.matrix_exp(self.unitary)
         unitary = unitary.unsqueeze(0).expand(batch_size, -1, -1)
         return torch.bmm(unitary, x.unsqueeze(-1)).squeeze(-1)
 
@@ -115,7 +115,7 @@ class ConsciousnessAttentionLayer(nn.Module):
     def __init__(self, dim: int):
         super().__init__()
         self.dim = dim
-        self.attention = nn.MultiheadAttention(dim, num_heads=8)
+        self.attention = nn.MultiheadAttention(dim, num_heads=8, batch_first=True)
     
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         """Apply consciousness-specific attention."""

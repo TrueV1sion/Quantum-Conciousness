@@ -1,7 +1,7 @@
 # quantum_simulation.py
 
 from qiskit import QuantumCircuit, Aer, execute
-from qiskit.quantum_info import Statevector, Operator, DensityMatrix
+from qiskit.quantum_info import DensityMatrix, Statevector, concurrence, partial_trace
 from qiskit.extensions import UnitaryGate
 from typing import Any, Dict, List, Optional, Tuple
 import numpy as np
@@ -21,6 +21,8 @@ class QuantumSimulator:
         Args:
             num_qubits: Number of qubits to simulate
         """
+        if type(num_qubits) is not int or num_qubits < 1:
+            raise ValueError("Expected a positive integer number of qubits")
         self.num_qubits = num_qubits
         self.logger = logging.getLogger(__name__)
         self.backend = Aer.get_backend('statevector_simulator')
@@ -66,6 +68,8 @@ class QuantumSimulator:
             Resulting Statevector
         """
         try:
+            if circuit.num_qubits != self.num_qubits:
+                raise ValueError("Circuit width does not match this simulator")
             job = execute(circuit, self.backend)
             result = job.result()
             statevector = result.get_statevector(circuit)
@@ -96,10 +100,10 @@ class QuantumSimulator:
     
     def get_entanglement_map(self) -> Dict[str, float]:
         """
-        Calculate entanglement measures between qubits.
+        Calculate two-qubit concurrence, including for mixed reduced pairs.
         
         Returns:
-            Dictionary mapping qubit pairs to their entanglement measures
+            Dictionary mapping qubit pairs to concurrence in [0, 1].
         """
         if self.current_state is None:
             raise ValueError("No current state available. Run simulation first.")
@@ -121,41 +125,42 @@ class QuantumSimulator:
             raise
     
     def state_to_tensor(self) -> torch.Tensor:
-        """
-        Convert current quantum state to PyTorch tensor.
-        
-        Returns:
-            Quantum state as PyTorch tensor
+        """Export independent float32 [real, imaginary] rows per basis state.
+
+        The old magnitude-only vector lost phase. Use torch.linalg.vector_norm
+        on the final axis of the exported tensor for a magnitude-only display.
         """
         if self.current_state is None:
             raise ValueError("No current state available. Run simulation first.")
-        
-        try:
-            state_vector = self.current_state.data
-            return torch.from_numpy(np.abs(state_vector)).float()
-            
-        except Exception as e:
-            self.logger.error(f"State to tensor conversion failed: {str(e)}")
-            raise
-    
+        amplitudes = torch.from_numpy(self.current_state.data)
+        return torch.view_as_real(amplitudes).to(dtype=torch.float32, copy=True)
+
     def tensor_to_state(self, tensor: torch.Tensor) -> None:
+        """Import amplitude pairs or a real/complex vector and normalize.
+
+        This is a snapshot boundary. Gradients and device placement are not
+        retained. Legacy magnitudes imply zero phase, which cannot restore
+        relative phases discarded by an older export.
         """
-        Convert PyTorch tensor to quantum state.
-        
-        Args:
-            tensor: PyTorch tensor representing quantum state
-        """
-        try:
-            # Normalize tensor
-            normalized = tensor / torch.norm(tensor)
-            # Convert to complex numpy array
-            state_vector = normalized.numpy().astype(np.complex128)
-            self.current_state = Statevector(state_vector)
-            
-        except Exception as e:
-            self.logger.error(f"Tensor to state conversion failed: {str(e)}")
-            raise
-    
+        count = 1 << self.num_qubits
+        if tensor.shape == (count,):
+            vector = tensor.detach().to(device="cpu", dtype=torch.complex128)
+            pairs = torch.view_as_real(vector.resolve_conj())
+        elif tensor.shape == (count, 2) and not tensor.is_complex():
+            pairs = tensor.detach().to(device="cpu", dtype=torch.float64)
+        else:
+            raise ValueError(f"Expected {count} amplitudes or {count} real/imaginary pairs")
+        if not torch.isfinite(pairs).all():
+            raise ValueError("Amplitudes must be finite")
+        scale = pairs.abs().max()
+        if scale == 0:
+            raise ValueError("Cannot normalize a zero state")
+        # Rescale real coordinates first to avoid overflow and underflow.
+        scaled = pairs / scale
+        normalized = scaled / torch.linalg.vector_norm(scaled)
+        vector = torch.complex(normalized[:, 0], normalized[:, 1])
+        self.current_state = Statevector(vector.numpy())
+
     def get_quantum_features(self) -> Dict[str, Any]:
         """
         Extract quantum features from current state.
@@ -194,28 +199,28 @@ class QuantumSimulator:
         elif op_type == 'custom_unitary':
             unitary = UnitaryGate(params['matrix'])
             circuit.append(unitary, [params['qubit']])
+        else:
+            raise ValueError(f"Unknown operation {op_type!r}")
     
     def _calculate_entanglement(self, density_matrix: np.ndarray, qubit1: int, qubit2: int) -> float:
-        """Calculate entanglement between two qubits using partial trace."""
-        # Simplified entanglement measure using linear entropy of reduced density matrix
-        reduced_dm = self._partial_trace(density_matrix, [qubit1, qubit2])
-        linear_entropy = 1 - np.trace(np.matmul(reduced_dm, reduced_dm))
-        return linear_entropy
-    
+        """Concurrence of the selected reduced pair, not its mixedness."""
+        if qubit1 == qubit2:
+            raise ValueError("A pair requires two distinct qubits")
+        reduced = self._partial_trace(density_matrix, [qubit1, qubit2])
+        return float(concurrence(DensityMatrix(reduced)))
+
     def _partial_trace(self, density_matrix: np.ndarray, qubits: List[int]) -> np.ndarray:
-        """Calculate partial trace over specified qubits."""
-        # Simplified implementation for 2-qubit reduced density matrix
-        dims = [2] * self.num_qubits
-        reduced_dm = np.zeros((4, 4), dtype=np.complex128)
-        
-        # Perform partial trace (simplified version)
-        for i in range(2**self.num_qubits):
-            for j in range(2**self.num_qubits):
-                if all(i >> k & 1 == j >> k & 1 for k in range(self.num_qubits) if k not in qubits):
-                    reduced_dm[i & 3, j & 3] += density_matrix[i, j]
-        
-        return reduced_dm
-    
+        """Keep the given subset in Qiskit order (lowest index least significant)."""
+        if not qubits or len(set(qubits)) != len(qubits) or any(
+            q not in range(self.num_qubits) for q in qubits
+        ):
+            raise ValueError("Expected distinct qubit indices in range")
+        state = DensityMatrix(density_matrix)
+        if state.num_qubits != self.num_qubits:
+            raise ValueError("Density matrix width does not match this simulator")
+        discard = [q for q in range(self.num_qubits) if q not in qubits]
+        return partial_trace(state, discard).data if discard else state.data.copy()
+
     def _calculate_purity(self) -> float:
         """Calculate state purity."""
         density_matrix = self.get_density_matrix()
@@ -227,7 +232,7 @@ class QuantumSimulator:
         eigenvalues = np.linalg.eigvalsh(density_matrix)
         # Remove small imaginary components and zero eigenvalues
         eigenvalues = np.real(eigenvalues[eigenvalues > 1e-10])
-        return float(-np.sum(eigenvalues * np.log2(eigenvalues)))
+        return max(0.0, float(-np.sum(eigenvalues * np.log2(eigenvalues))))
     
     def _calculate_superposition(self) -> float:
         """Calculate degree of superposition."""
@@ -235,16 +240,25 @@ class QuantumSimulator:
             return 0.0
         state_vector = self.current_state.data
         # Use normalized L1 norm as superposition measure
-        return float(np.sum(np.abs(state_vector)) / np.sqrt(len(state_vector)))
+        return min(1.0, float(np.sum(np.abs(state_vector)) / np.sqrt(len(state_vector))))
     
-    def _calculate_phase_distribution(self) -> Dict[str, float]:
+    def _calculate_phase_distribution(self) -> Dict[str, Optional[float]]:
         """Calculate phase distribution of state."""
         if self.current_state is None:
             return {}
         state_vector = self.current_state.data
-        phases = np.angle(state_vector)
+        # Fix global phase by the largest component, ignoring zero amplitudes.
+        # Entropy here describes a 16-bin, probability-weighted phase histogram.
+        ref = state_vector[np.argmax(np.abs(state_vector))]
+        weights = np.abs(state_vector) ** 2
+        mask = weights > 0
+        phases = np.mod(np.angle(state_vector[mask] * ref.conjugate()), 2 * np.pi)
+        probs = weights[mask] / weights[mask].sum()
+        bins = np.histogram(phases, bins=16, range=(0, 2 * np.pi), weights=probs)[0]
+        bins = bins[bins > 0]
+        mean = np.sum(probs * np.exp(1j * phases))
         return {
-            'mean_phase': float(np.mean(phases)),
-            'phase_std': float(np.std(phases)),
-            'phase_entropy': float(-np.sum(phases**2 * np.log2(phases**2 + 1e-10)))
+            'mean_phase': float(np.angle(mean)) if abs(mean) > 1e-12 else None,
+            'phase_std': float(np.sqrt(-2 * np.log(min(1.0, abs(mean))))) if abs(mean) > 1e-12 else None,
+            'phase_entropy': max(0.0, float(-np.sum(bins * np.log2(bins))))
         }

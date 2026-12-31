@@ -12,9 +12,12 @@ import torch.distributed as dist
 from torch.nn.parallel import DistributedDataParallel
 import uvicorn
 from fastapi import FastAPI
-from pydantic import BaseSettings
-from redis import Redis
-from celery import Celery
+from pydantic.v1 import BaseSettings  # Legacy settings under Pydantic 2.
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from celery import Celery
+    from redis import Redis
 
 class DeploymentConfig(BaseSettings):
     """Production deployment settings with environment variable support."""
@@ -49,12 +52,13 @@ class ModelCache:
     
     def __init__(self, config: DeploymentConfig):
         self.config = config
-        self.redis_client: Optional[Redis] = None
+        self.redis_client: Optional["Redis"] = None
         self._initialize_redis()
     
     def _initialize_redis(self) -> None:
         """Initialize Redis connection for model caching."""
         try:
+            from redis import Redis
             self.redis_client = Redis(
                 host=self.config.redis_host,
                 port=self.config.redis_port,
@@ -121,10 +125,11 @@ def setup_model_parallel(
         logging.error(f"Model parallel setup failed: {e}")
         return model
 
-def create_celery_app(config: DeploymentConfig) -> Celery:
+def create_celery_app(config: DeploymentConfig) -> "Celery":
     """Create Celery app for async task processing."""
     redis_url = f"redis://{config.redis_host}:{config.redis_port}/{config.redis_db}"
     
+    from celery import Celery
     celery_app = Celery(
         "quantum_consciousness",
         broker=redis_url,
